@@ -42,6 +42,11 @@
 #include <IOKit/IOCFPlugIn.h>
 #include <CoreFoundation/CFNumber.h>
 #include <mach/mach_port.h>
+#include <os/log.h>
+#include <unistd.h>
+
+// Always written to the system log, so a unit that is skipped can be diagnosed.
+#define USBLog(format, ...) os_log(OS_LOG_DEFAULT, "MIDISPORT: " format, ##__VA_ARGS__)
 #include "USBUtils.h"
 
 #if DEBUG
@@ -60,6 +65,7 @@ USBDeviceManager::USBDeviceManager(CFRunLoopRef notifyRunLoop) :
 	mDeviceAddIterator = NULL;
 	mDeviceRemoveIterator = NULL;
 	mIteratorsNeedEmptying = false;
+	mRetryTimer = NULL;
 
     // Create a master port for communication with the I/O Kit.
 	// This gets the master device mach port through which all messages
@@ -111,6 +117,11 @@ errexit:
 
 USBDeviceManager::~USBDeviceManager()
 {
+	for (BusyDeviceList::iterator it = mBusyDevices.begin(); it != mBusyDevices.end(); ++it)
+		IOObjectRelease(it->device);
+	mBusyDevices.clear();
+	StopRetryTimer();
+
 	if (mRunLoop != NULL && mRunLoopSource != NULL) {
 		if (CFRunLoopContainsSource(mRunLoop, mRunLoopSource, kCFRunLoopDefaultMode)) {
 			CFRunLoopRemoveSource(mRunLoop, mRunLoopSource, kCFRunLoopDefaultMode);
@@ -189,16 +200,106 @@ void	USBDeviceManager::DevicesRemoved(io_iterator_t devIter)
 #if DEBUG
 		printf("removed device 0x%X\n", (int)ioDeviceObj);
 #endif
+		for (BusyDeviceList::iterator it = mBusyDevices.begin(); it != mBusyDevices.end(); ++it) {
+			if (IOObjectIsEqualTo(it->device, ioDeviceObj)) {
+				IOObjectRelease(it->device);
+				mBusyDevices.erase(it);
+				break;
+			}
+		}
 		DeviceRemoved(ioDeviceObj);
 		IOObjectRelease(ioDeviceObj);
 	}
 }
 
+// Name of the process that has the device open, if macOS publishes it.
+static void	LogDeviceOwner(io_service_t ioDeviceObj)
+{
+	char owner[128] = "not published";
+	CFTypeRef property = IORegistryEntryCreateCFProperty(ioDeviceObj, CFSTR("UsbExclusiveOwner"), kCFAllocatorDefault, 0);
+
+	if (property != NULL) {
+		if (CFGetTypeID(property) == CFStringGetTypeID())
+			CFStringGetCString((CFStringRef) property, owner, sizeof(owner), kCFStringEncodingUTF8);
+		CFRelease(property);
+	}
+	USBLog("the unit is already open. Owner: %{public}s", owner);
+}
+
 void	USBDeviceManager::DevicesAdded(io_iterator_t devIter)
 {
-	io_service_t	ioDeviceObj			= NULL;
+	io_service_t	ioDeviceObj;
 
-	while ((ioDeviceObj = IOIteratorNext(devIter)) != (io_iterator_t) NULL) {
+	while ((ioDeviceObj = IOIteratorNext(devIter)) != (io_service_t) 0) {
+		if (DeviceAdded(ioDeviceObj, true) && mRunLoop != NULL) {
+			// Something else has the unit open. macOS sends no second notification when it becomes
+			// free, so keep a reference and try again from a timer.
+			BusyDevice busy = { ioDeviceObj, 0 };	// keeps the reference from the iterator
+			LogDeviceOwner(ioDeviceObj);
+			mBusyDevices.push_back(busy);
+			StartRetryTimer();
+		}
+		else
+			IOObjectRelease(ioDeviceObj);
+	}
+}
+
+// Try the busy units again. The timer does not block, so the other units keep running.
+// Every 0.25 s for the first 10 s, then every 2 s until the unit opens or is disconnected.
+void	USBDeviceManager::RetryBusyDevices()
+{
+	BusyDeviceList devices;
+
+	devices.swap(mBusyDevices);
+	for (BusyDeviceList::iterator it = devices.begin(); it != devices.end(); ++it) {
+		int attempt = ++it->attempts;
+		bool tryNow = attempt <= 40 || attempt % 8 == 0;
+
+		if (!tryNow || DeviceAdded(it->device, false)) {
+			if (attempt == 40)
+				LogDeviceOwner(it->device);
+			mBusyDevices.push_back(*it);
+		}
+		else {
+			USBLog("the busy unit was handled after %{public}d timer ticks", attempt);
+			IOObjectRelease(it->device);
+		}
+	}
+	if (mBusyDevices.empty())
+		StopRetryTimer();
+}
+
+void	USBDeviceManager::RetryTimerCallback(CFRunLoopTimerRef timer, void *info)
+{
+	((USBDeviceManager *)info)->RetryBusyDevices();
+}
+
+void	USBDeviceManager::StartRetryTimer()
+{
+	if (mRetryTimer != NULL)
+		return;
+	CFRunLoopTimerContext context = { 0, this, NULL, NULL, NULL };
+	mRetryTimer = CFRunLoopTimerCreate(kCFAllocatorDefault, CFAbsoluteTimeGetCurrent() + 0.25, 0.25, 0, 0, RetryTimerCallback, &context);
+	if (mRetryTimer != NULL)
+		CFRunLoopAddTimer(mRunLoop, mRetryTimer, kCFRunLoopDefaultMode);
+}
+
+void	USBDeviceManager::StopRetryTimer()
+{
+	if (mRetryTimer != NULL) {
+		CFRunLoopTimerInvalidate(mRetryTimer);
+		CFRelease(mRetryTimer);
+		mRetryTimer = NULL;
+	}
+}
+
+// Open and start one unit, if it is ours. Does not consume the reference to ioDeviceObj.
+// Returns true if the unit is ours but something else has it open.
+bool	USBDeviceManager::DeviceAdded(io_service_t ioDeviceObj, bool logOpen)
+{
+	bool			busy = false;
+
+	{
 		IOCFPlugInInterface 	**ioPlugin;
 		IOUSBDeviceInterface 	**deviceIntf = NULL;
 		IOReturn	 			kr;
@@ -219,9 +320,7 @@ void	USBDeviceManager::DevicesAdded(io_iterator_t devIter)
 #if DEBUG
             printf("Unable to create a plug-in (%08x)\n", kr);
 #endif
-            kr = IOObjectRelease(ioDeviceObj);
-            __Require(kr == kIOReturnSuccess, nextDevice);
-            continue;
+            return false;
         }
 
         // Now create the device interface
@@ -268,12 +367,22 @@ void	USBDeviceManager::DevicesAdded(io_iterator_t devIter)
 #endif
 
 			// Open the device
-			__Require_noErr((*deviceIntf)->USBDeviceOpen(deviceIntf), nextDevice);
+			kr = (*deviceIntf)->USBDeviceOpen(deviceIntf);
+			if (logOpen || kr != kIOReturnExclusiveAccess)
+				USBLog("found product 0x%{public}x version 0x%{public}x, open result 0x%{public}x", devProduct, devReleaseNumber, kr);
+			if (kr != kIOReturnSuccess) {
+				busy = (kr == kIOReturnExclusiveAccess);
+				goto nextDevice;
+			}
 			deviceOpen = true;
 
 			// Set the configuration
 			//require_noerr((*deviceIntf)->GetConfiguration(deviceIntf, &curConfig), closeDevice);
-			__Require_noErr((*deviceIntf)->SetConfiguration(deviceIntf, configDesc->bConfigurationValue), closeDevice);
+			kr = (*deviceIntf)->SetConfiguration(deviceIntf, configDesc->bConfigurationValue);
+			if (kr != kIOReturnSuccess) {
+				USBLog("product 0x%{public}x: SetConfiguration failed 0x%{public}x", devProduct, kr);
+				goto closeDevice;
+			}
 #if DEBUG
             printf("Correctly set the configuration %d\n", (int)configDesc->bConfigurationValue);
 #endif
@@ -281,6 +390,7 @@ void	USBDeviceManager::DevicesAdded(io_iterator_t devIter)
 			GetInterfaceToUse(deviceIntf, desiredInterface, desiredAltSetting);
             // Delay 5mS, as it seems sometimes the interface iterator can find no interfaces, possibly from a race condition.
             mach_timespec_t delay;
+            delay.tv_sec = 0;	// was not initialised, so the wait could have any length
             delay.tv_nsec = 5000000;
             IOKitWaitQuiet(mMasterDevicePort, &delay);
 
@@ -290,12 +400,29 @@ void	USBDeviceManager::DevicesAdded(io_iterator_t devIter)
 			intfRequest.bInterfaceProtocol	= kIOUSBFindInterfaceDontCare;
 			intfRequest.bAlternateSetting	= desiredAltSetting;
 			
-			__Require_noErr((*deviceIntf)->CreateInterfaceIterator(deviceIntf, &intfRequest, &intfIter), closeDevice);
+			// SetConfiguration makes macOS build the interfaces again, in the background. An iterator that is
+			// created too early is empty, and the unit was then skipped. Try again for up to 2 seconds.
+			for (int attempt = 0; attempt < 100; attempt++) {
+				kr = (*deviceIntf)->CreateInterfaceIterator(deviceIntf, &intfRequest, &intfIter);
+				if (kr == kIOReturnSuccess && (ioInterfaceObj = IOIteratorNext(intfIter)) != (io_service_t) 0) {
+					USBLog("product 0x%{public}x: interface found after %{public}d retries", devProduct, attempt);
+					break;
+				}
+				if (intfIter != (io_iterator_t) 0) {
+					IOObjectRelease(intfIter);
+					intfIter = 0;
+				}
+				usleep(20000);
+			}
+			if (ioInterfaceObj == (io_service_t) 0) {
+				USBLog("product 0x%{public}x: no USB interface found, 0x%{public}x", devProduct, kr);
+				goto closeDevice;
+			}
 #if DEBUG
             printf("Correctly created the interface iterator\n");
 #endif
 
-			while ((ioInterfaceObj = IOIteratorNext(intfIter)) != (io_iterator_t) NULL) {
+			for ( ; ioInterfaceObj != (io_service_t) 0; ioInterfaceObj = IOIteratorNext(intfIter)) {
 #if DEBUG
 				printf("interface index %d\n", interfaceIndex++);
 #endif
@@ -311,8 +438,13 @@ void	USBDeviceManager::DevicesAdded(io_iterator_t devIter)
 #if DEBUG
 					printf("found desired interface %d\n", intfNumber);
 #endif
-					__Require_noErr((*interfaceIntf)->USBInterfaceOpen(interfaceIntf), nextInterface);
+					kr = (*interfaceIntf)->USBInterfaceOpen(interfaceIntf);
+					if (kr != kIOReturnSuccess) {
+						USBLog("product 0x%{public}x: USBInterfaceOpen failed 0x%{public}x", devProduct, kr);
+						goto nextInterface;
+					}
 					keepOpen = FoundInterface(ioDeviceObj, ioInterfaceObj, deviceIntf, interfaceIntf, devVendor, devProduct, desiredInterface, desiredAltSetting);
+					USBLog("product 0x%{public}x: in use = %{public}d", devProduct, keepOpen);
 #if DEBUG
                     printf("keeping it open = %d\n", keepOpen);
 #endif
@@ -345,7 +477,6 @@ closeDevice:
 nextDevice:
 		if (deviceIntf != NULL && !keepOpen)
 			(*deviceIntf)->Release(deviceIntf);
-		IOObjectRelease(ioDeviceObj);
-	} 
-	// Device iteration is complete.
+	}
+	return busy;
 }

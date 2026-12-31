@@ -41,6 +41,7 @@
 #define __USBUtils_h__
 
 #include <IOKit/usb/IOUSBLib.h>
+#include <list>
 
 // USBDeviceManager
 // Abstract base class to locate USB devices.
@@ -102,6 +103,22 @@ protected:
 	io_iterator_t			mDeviceAddIterator;
 	io_iterator_t			mDeviceRemoveIterator;
 	bool					mIteratorsNeedEmptying;
+
+	// Units that were open in another process when they connected.
+	struct BusyDevice {
+		io_service_t	device;
+		int				attempts;
+	};
+	typedef std::list<BusyDevice> BusyDeviceList;
+
+	bool			DeviceAdded(io_service_t ioDeviceObj, bool logOpen);
+	void			RetryBusyDevices();
+	void			StartRetryTimer();
+	void			StopRetryTimer();
+	static void		RetryTimerCallback(CFRunLoopTimerRef timer, void *info);
+
+	BusyDeviceList			mBusyDevices;
+	CFRunLoopTimerRef		mRetryTimer;
 	
 	CFRunLoopRef			mRunLoop;
 };
